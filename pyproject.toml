@@ -1,0 +1,71 @@
+# banga-engine — project metadata + tool config (house style, ~100 cols).
+#
+# NOT a pip-installable package: the modules deploy Lambda-flat (src/ingest, src/journal)
+# or run as flat local scripts (local/). The [project] table documents identity + the deps
+# the kept code actually needs; there is deliberately no build-system.
+#
+# Runtime deps by surface:
+#   * local/store, local/coalesce, local/routing, local/emit, local/screener,
+#     local/exemplars, src/ingest adapters, src/ingest/attest — stdlib only.
+#   * local/drain, src/journal, src/ingest/boundaries — boto3 (a Lambda runtime built-in).
+#   * YAML config/policy/routing loading — PyYAML, optional + lazily imported.
+#   * src/ingest/sheetpoll — google-auth/urllib3/packaging, deferred imports; Lambda-side
+#     only (see src/ingest/requirements.txt). Never needed for the tests.
+#
+# Test deps: pytest + hypothesis + boto3 + PyYAML (tests are offline — no network, no AWS
+# calls; boto3 is imported but every client/table is faked or lazy).
+#
+# House style (inherited from the predecessor service banga was seeded from): black +
+# isort(profile=black) + ruff + flake8, all at line-length 100. Its purpose is to make
+# lint verdicts MEAN SOMETHING — without this file, black/ruff default to 88 cols and
+# falsely flag every ~90-char line in this ~100-col codebase.
+#
+# Scope note (P1, 2026-07-30): this config is added WITHOUT a wholesale reformat of the
+# pre-existing P0 files. A handful of P0 lines run 101-110 cols and the Slack path is kept
+# byte-identical on purpose (it is the live production ingest), so some legacy black/ruff
+# E501/UP verdicts remain until a separate, deliberate formatting pass. New P1 code is clean
+# under all four tools.
+
+[project]
+name = "banga-engine"
+version = "1.0.0"
+description = "banga (방아) — a two-tier event-queue engine: server tier for capture-while-away persistence, local tier as the durable processing seam"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.34",
+]
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6"]
+dev = ["pytest>=8", "hypothesis>=6", "pyyaml>=6"]
+
+[tool.black]
+line-length = 100
+target-version = ["py312"]
+
+[tool.isort]
+profile = "black"
+line_length = 100
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C90"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.flake8]
+# flake8 does not natively read pyproject.toml — it needs the `Flake8-pyproject` plugin to
+# honour this section (ruff already enforces the same E/F/C90 rule set line-for-line, so this
+# is the documentary source of truth for the flake8 knobs). E203/W503 are the standard
+# black-compatibility ignores; C901 mirrors the cyclomatic <=10 house rule.
+max-line-length = 100
+max-complexity = 10
+extend-ignore = ["E203", "W503"]
+exclude = [".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".hypothesis", ".aws-sam"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

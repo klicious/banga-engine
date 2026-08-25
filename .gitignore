@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.benchmarks/
+.coverage
+htmlcov/
+
+# AWS SAM build artifacts
+.aws-sam/
+samconfig.toml
+
+# Live lane substrate — never committed (instance data, not engine code)
+local-queue*
+exemplars/
+
+# OS / editor
+.DS_Store

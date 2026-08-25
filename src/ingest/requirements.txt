@@ -1,0 +1,13 @@
+# sheetpoll (T-G) deps ONLY — the ingest front door (app.py) imports none of these
+# (sheetpoll.py defers its google-auth imports into its own handler path).
+# Build reality (verified 2026-08-07, sam 1.164 / google-auth 2.56.3): `sam build` on the
+# mac resolves LAMBDA-TARGET manylinux x86_64 wheels (observed:
+# _cffi_backend.cpython-312-x86_64-linux-gnu.so in the built bundle), and pip pulls
+# `cryptography` transitively under google-auth — both Lambda-correct as built. If a future
+# `sam build` ever bundles a macOS (.dylib / darwin .so) wheel instead, switch to a
+# container build before deploying.
+google-auth>=2.28,<3
+urllib3>=2,<3
+# google.auth.transport.urllib3 imports `packaging` at module load (urllib3-version probe) —
+# absent it, the sheetpoll handler dies on ImportError (live-caught 2026-08-07, invoke #1).
+packaging>=24

@@ -1,0 +1,422 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  banga event queue — multi-source ingest -> AWS journal (design of record 2026-07-30).
+  Lambda Function URL (ingest, source-adapter registry) -> SQS (+DLQ) -> Lambda (journal)
+  -> DynamoDB. ONE template, per-stack parameters: the default stack wires slack only
+  (defaults); a second stack (e.g. banga-wire-events) wires telegram/github/dooray via
+  parameter overrides. A source is enabled only when its SSM param NAME is set; unwired routes
+  fail closed (404). Deploy: sam deploy. This template creates NO secret
+  values — SSM SecureString params are created out-of-band and referenced
+  by NAME only.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: banga-events
+    Description: >
+      Per-stack name prefix for the physical resources (table / queues / functions), so a second
+      stack (e.g. banga-wire-events) does not collide with banga-events on named resources. The
+      DEFAULT is "banga-events" — a default-stack redeploy resolves every name exactly as today
+      (byte-identical), while a second stack passes its own prefix.
+  SlackSigningSecretParamName:
+    Type: String
+    Default: /banga-events/slack-signing-secret
+    Description: >
+      SSM SecureString parameter NAME holding the Slack app signing secret.
+      Created out-of-band. Never a value in this template.
+  SlackBotTokenParamName:
+    Type: String
+    Default: /banga-events/slack-bot-token
+    Description: >
+      SSM SecureString parameter NAME holding the Slack bot token (xoxb-).
+      Created out-of-band. Never a value in this template.
+  BotUserId:
+    Type: String
+    AllowedPattern: '^U[A-Z0-9]+$'
+    ConstraintDescription: must be a Slack user id (U...) — REQUIRED, no default
+    Description: >
+      The Slack app's bot USER id (e.g. U0XXXXXXX — NOT a secret). REQUIRED at deploy
+      (belt-and-suspenders): ingest needs it to drop the bot's own EDITED thread-replies,
+      whose message_changed wrapper carries no top-level bot_id. Resolve once via auth.test.
+      The journal is the unconditional author_id backstop.
+      On a Slack-less instance, pass any syntactically-valid dummy id — it is unused.
+
+  # --- multi-source parameters (P1 migration) — DEFAULT "" leaves each source UNWIRED ---
+  # A source is WIRED only when its param is a non-empty SSM param NAME. With every default
+  # left as-is, the default stack deploys with telegram/github/dooray absent (no env var,
+  # no IAM) — behaviourally identical to today. A wire-source stack sets these at deploy time.
+  TelegramWebhookSecretParamName:
+    Type: String
+    Default: ""
+    Description: >
+      SSM SecureString parameter NAME for the Telegram setWebhook secret_token. Empty (default)
+      = telegram UNWIRED on this stack. Created out-of-band; never a value here.
+  TelegramOpsWebhookSecretParamName:
+    Type: String
+    Default: /banga-events/telegram-ops-webhook-secret
+    Description: >
+      SSM SecureString parameter NAME for a second Telegram bot's ("ops") setWebhook
+      secret_token (operator ruling R1, 2026-08-01: a SEPARATE telegram-ops source). Non-empty
+      DEFAULT wires the route; until the secret is pushed out-of-band the route fails closed 401
+      (SecretNotProvisioned). Set to "" to leave telegram-ops UNWIRED (fail closed 404). Never a
+      value here.
+  GithubWebhookSecretParamName:
+    Type: String
+    Default: ""
+    Description: >
+      SSM SecureString parameter NAME for the GitHub webhook HMAC secret. Empty (default) =
+      github UNWIRED on this stack. Created out-of-band; never a value here.
+  LinearWebhookSecretParamName:
+    Type: String
+    Default: ""
+    Description: >
+      SSM SecureString parameter NAME for the Linear webhook signing secret (T-B 2026-08-07).
+      Empty (default) = linear UNWIRED on this stack. Created out-of-band; never a value here.
+  SlackScopeDenylist:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated Slack channel ids where the 2026-08-07 E-3 EXPANSION kinds
+      (channel_message / thread_reply) are suppressed at the journal (operator decision ② —
+      a designated channel). Legacy bot-scope kinds (mention/dm/bot_thread_reply) are
+      unaffected. NOT a secret (channel ids). Empty = expansion applies everywhere.
+  SheetPollSaJsonParamName:
+    Type: String
+    Default: ""
+    Description: >
+      SSM SecureString parameter NAME holding the Google service-account JSON for the
+      sheetpoll poller (T-G 2026-08-07). Empty (default) = sheetpoll UNWIRED (no function,
+      no schedule, no IAM). Created out-of-band; never a value here.
+  SheetPollSheetId:
+    Type: String
+    Default: ""
+    Description: >
+      Google Sheet id the sheetpoll poller watches (NOT a secret). Empty (default) =
+      sheetpoll UNWIRED — both this and SheetPollSaJsonParamName must be set to wire it.
+  SheetPollWatchTabs:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated tab titles for sheetpoll to watch. Empty = ALL tabs
+      (robust default: a renamed/added tab is auto-covered; a removed tab emits a change).
+  DoorayTaskHookTokenParamName:
+    Type: String
+    Default: ""
+    Description: >
+      SSM SecureString parameter NAME for the Dooray task-webhook capability-URL token. Empty
+      (default) = dooray UNWIRED on this stack. Created out-of-band; never a value here.
+  DoorayTaskProjectIds:
+    Type: String
+    Default: ""
+    Description: >
+      Optional comma-separated Dooray project.id allow-list (defense-in-depth after the token).
+      Empty = allow all projects (the handler default).
+  DefaultSource:
+    Type: String
+    Default: ""
+    Description: >
+      Optional override for the source a root ("/") request routes to. Empty = the code default
+      ("slack"), preserving the pre-existing Function-URL root-path integration.
+  LaneAttestKeyParamName:
+    Type: String
+    Default: /banga-events/lane-attest-key
+    Description: >
+      SSM SecureString parameter NAME for the ATTEST v1 lane-attest HMAC key. Non-empty DEFAULT
+      wires the key name into ingest; stamping is BEST-EFFORT (fail-open) — until the key value is
+      pushed out-of-band, ingest skips stamping and enqueues normally (never fails ingest). Set to
+      "" to disable stamping entirely. Never a value in this template.
+
+Conditions:
+  # A source is wired iff its param name is non-empty. Unwired -> the env var and the per-ARN
+  # SSM grant are both AWS::NoValue (absent), so an unwired route fails closed (404) with no
+  # dangling IAM. Slack is intentionally NOT conditional here (kept exactly as today,
+  # default-stack-safe).
+  TelegramWired: !Not [!Equals [!Ref TelegramWebhookSecretParamName, ""]]
+  TelegramOpsWired: !Not [!Equals [!Ref TelegramOpsWebhookSecretParamName, ""]]
+  GithubWired: !Not [!Equals [!Ref GithubWebhookSecretParamName, ""]]
+  LinearWired: !Not [!Equals [!Ref LinearWebhookSecretParamName, ""]]
+  DoorayWired: !Not [!Equals [!Ref DoorayTaskHookTokenParamName, ""]]
+  DoorayProjectFilterSet: !Not [!Equals [!Ref DoorayTaskProjectIds, ""]]
+  DefaultSourceSet: !Not [!Equals [!Ref DefaultSource, ""]]
+  LaneAttestWired: !Not [!Equals [!Ref LaneAttestKeyParamName, ""]]
+  SlackScopeDenylistSet: !Not [!Equals [!Ref SlackScopeDenylist, ""]]
+  SheetPollSaSet: !Not [!Equals [!Ref SheetPollSaJsonParamName, ""]]
+  SheetPollSheetSet: !Not [!Equals [!Ref SheetPollSheetId, ""]]
+  SheetPollWired: !And [!Condition SheetPollSaSet, !Condition SheetPollSheetSet]
+  SheetPollWatchTabsSet: !Not [!Equals [!Ref SheetPollWatchTabs, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    MemorySize: 256
+    Timeout: 15
+    Tracing: Active
+    Architectures:
+      - x86_64
+
+Resources:
+
+  # --- DynamoDB journal (the truth) ---
+  EventsTable:
+    Type: AWS::DynamoDB::Table
+    # The journal IS the audit trail (design: retention indefinite). Retain it across stack
+    # teardown/replace so `sam delete` never silently destroys captured events (D-19 spirit).
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref NamePrefix
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: event_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: received_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: event_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: received_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: project
+          Value: !Ref NamePrefix
+
+  # --- SQS transport + dead-letter queue ---
+  EventDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${NamePrefix}-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  EventQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${NamePrefix}-queue
+      VisibilityTimeout: 360          # >= 6x journal Timeout (60s)
+      MessageRetentionPeriod: 345600  # 4 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EventDLQ.Arn
+        maxReceiveCount: 5
+
+  # --- ingest Lambda (Function URL, fast ACK) ---
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-ingest
+      CodeUri: src/ingest/
+      Handler: app.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref EventQueue
+          SLACK_SIGNING_SECRET_PARAM: !Ref SlackSigningSecretParamName
+          BOT_USER_ID: !Ref BotUserId
+          # Wired sources only — an unwired param resolves to AWS::NoValue (env var absent),
+          # so handlers.resolve_secret raises UnwiredSource -> the dispatcher returns 404.
+          TELEGRAM_WEBHOOK_SECRET_PARAM:
+            !If [TelegramWired, !Ref TelegramWebhookSecretParamName, !Ref "AWS::NoValue"]
+          TELEGRAM_OPS_WEBHOOK_SECRET_PARAM:
+            !If [TelegramOpsWired, !Ref TelegramOpsWebhookSecretParamName, !Ref "AWS::NoValue"]
+          GITHUB_WEBHOOK_SECRET_PARAM:
+            !If [GithubWired, !Ref GithubWebhookSecretParamName, !Ref "AWS::NoValue"]
+          LINEAR_WEBHOOK_SECRET_PARAM:
+            !If [LinearWired, !Ref LinearWebhookSecretParamName, !Ref "AWS::NoValue"]
+          DOORAY_TASK_HOOK_TOKEN_PARAM:
+            !If [DoorayWired, !Ref DoorayTaskHookTokenParamName, !Ref "AWS::NoValue"]
+          DOORAY_TASK_PROJECT_IDS:
+            !If [DoorayProjectFilterSet, !Ref DoorayTaskProjectIds, !Ref "AWS::NoValue"]
+          DEFAULT_SOURCE:
+            !If [DefaultSourceSet, !Ref DefaultSource, !Ref "AWS::NoValue"]
+          # ATTEST v1 lane-attest key param NAME. Absent (LaneAttestWired false) -> ingest skips
+          # stamping (fail-open); present but secret not yet stored -> also skips (never fails).
+          LANE_ATTEST_KEY_PARAM:
+            !If [LaneAttestWired, !Ref LaneAttestKeyParamName, !Ref "AWS::NoValue"]
+      FunctionUrlConfig:
+        AuthType: NONE
+      Policies:
+        - Statement:
+            - Sid: EnqueueEvents
+              Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt EventQueue.Arn
+            - Sid: ReadSigningSecret
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SlackSigningSecretParamName}
+            # Per-ARN ssm:GetParameter for each WIRED source — mirrors ReadSigningSecret,
+            # least-privilege (one ARN each), and AWS::NoValue when the source is unwired so the
+            # default deploy grants nothing new. Same SDK action as today
+            # (ssm:GetParameter); only the resource ARNs are added.
+            - !If
+              - TelegramWired
+              - Sid: ReadTelegramSecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramWebhookSecretParamName}
+              - !Ref "AWS::NoValue"
+            - !If
+              - TelegramOpsWired
+              - Sid: ReadTelegramOpsSecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramOpsWebhookSecretParamName}
+              - !Ref "AWS::NoValue"
+            - !If
+              - GithubWired
+              - Sid: ReadGithubSecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GithubWebhookSecretParamName}
+              - !Ref "AWS::NoValue"
+            - !If
+              - LinearWired
+              - Sid: ReadLinearSecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LinearWebhookSecretParamName}
+              - !Ref "AWS::NoValue"
+            - !If
+              - DoorayWired
+              - Sid: ReadDooraySecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DoorayTaskHookTokenParamName}
+              - !Ref "AWS::NoValue"
+            # ATTEST v1 lane-attest key read — same ssm:GetParameter action, one ARN, AWS::NoValue
+            # when the key name is blanked so a stamping-disabled deploy grants nothing extra.
+            - !If
+              - LaneAttestWired
+              - Sid: ReadLaneAttestKey
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LaneAttestKeyParamName}
+              - !Ref "AWS::NoValue"
+
+  # --- journal Lambda (SQS trigger, E-3 qualification + conditional put) ---
+  JournalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-journal
+      CodeUri: src/journal/
+      Handler: app.lambda_handler
+      Timeout: 60   # worst-case: a full batch of 10, each doing Slack lookups during a brown-out
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref EventsTable
+          SLACK_BOT_TOKEN_PARAM: !Ref SlackBotTokenParamName
+          # E-3 expansion suppression list (2026-08-07 amend, decision ② — a designated channel).
+          # Channel ids, NOT secrets; absent = the expansion kinds apply everywhere.
+          SLACK_SCOPE_DENYLIST:
+            !If [SlackScopeDenylistSet, !Ref SlackScopeDenylist, !Ref "AWS::NoValue"]
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EventQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+      Policies:
+        - Statement:
+            - Sid: JournalPut
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem   # _apply_edit (message_changed → text/edited_at) — eval strike-2 F-1
+              Resource: !GetAtt EventsTable.Arn
+            - Sid: ReadBotToken
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SlackBotTokenParamName}
+
+  # --- sheetpoll Lambda (T-G 2026-08-07: scheduled server-tier Google Sheet capture) ---
+  # Shares the ingest CodeUri so it enqueues through boundaries.enqueue (the ATTEST-stamping
+  # choke point) instead of duplicating attest/boundaries. Wired ONLY when BOTH the SA-JSON
+  # param name and the sheet id are set (SheetPollWired) — the default deploy creates nothing.
+  # IAM diff vs the design's stated "SSM read + SQS send" (new-SDK-call ⇒ IAM-diff rule):
+  # + dynamodb:GetItem/PutItem on the journal table, for the ONE reserved state item
+  # (event_id=sheetpoll#state, no status attribute — invisible to the gsi1 pending index).
+  SheetPollFunction:
+    Type: AWS::Serverless::Function
+    Condition: SheetPollWired
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-sheetpoll
+      CodeUri: src/ingest/
+      Handler: sheetpoll.lambda_handler
+      Timeout: 60   # whole-sheet batchGet + token mint, worst case
+      Environment:
+        Variables:
+          SHEET_ID: !Ref SheetPollSheetId
+          SHEET_SA_JSON_PARAM: !Ref SheetPollSaJsonParamName
+          QUEUE_URL: !Ref EventQueue
+          STATE_TABLE: !Ref EventsTable
+          WATCH_TABS:
+            !If [SheetPollWatchTabsSet, !Ref SheetPollWatchTabs, !Ref "AWS::NoValue"]
+          LANE_ATTEST_KEY_PARAM:
+            !If [LaneAttestWired, !Ref LaneAttestKeyParamName, !Ref "AWS::NoValue"]
+      Events:
+        Poll:
+          Type: Schedule
+          Properties:
+            Schedule: rate(30 minutes)
+            Enabled: true
+      Policies:
+        - Statement:
+            - Sid: ReadSheetSaJson
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SheetPollSaJsonParamName}
+            - Sid: EnqueueSheetEvents
+              Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt EventQueue.Arn
+            - Sid: SheetPollState
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt EventsTable.Arn
+            - !If
+              - LaneAttestWired
+              - Sid: ReadLaneAttestKey
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${LaneAttestKeyParamName}
+              - !Ref "AWS::NoValue"
+
+Outputs:
+  IngestUrl:
+    Description: Public Function URL — paste into Slack Event Subscriptions Request URL.
+    Value: !GetAtt IngestFunctionUrl.FunctionUrl
+  EventQueueUrl:
+    Description: SQS transport queue URL.
+    Value: !Ref EventQueue
+  DeadLetterQueueUrl:
+    Description: DLQ URL (inspect poison messages here).
+    Value: !Ref EventDLQ
+  EventsTableName:
+    Description: DynamoDB journal table name.
+    Value: !Ref EventsTable
