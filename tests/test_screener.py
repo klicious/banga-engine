@@ -68,7 +68,7 @@ def test_census_sees_consumed_events_that_load_pending_cannot(tmp_path):
 
 
 def test_census_coalesces_per_kind_never_per_event(tmp_path):
-    # §3b: "coalesced per KIND, never per event". The accumulator key is resolve_kind, NOT the raw
+    # Contract: "coalesced per KIND, never per event". The accumulator key is resolve_kind, NOT the raw
     # event["kind"] coalesce._partition uses (coalesce.py:77-87) — that key would make github ONE
     # class named (github, None) and lose the 2311/2 split entirely.
     q, idx = _seed(tmp_path, [(_wire(f"g{i}"), "consumed") for i in range(3)]
@@ -107,7 +107,7 @@ def test_census_marks_known_classes_defined_and_unknown_undefined(tmp_path):
 
 
 def test_census_carries_no_sample_on_a_defined_row(tmp_path):
-    # payload minimisation (§5.3): a DEFINED class needs no payload copy in the census — the
+    # payload minimisation rule: a DEFINED class needs no payload copy in the census — the
     # exemplar store already holds one.
     q, idx = _seed(tmp_path, [(_wire("g1"), "consumed")])
     item = screener.census(q, idx, routes=ROUTES)["classes"][("github", "github.push")]
@@ -115,7 +115,7 @@ def test_census_carries_no_sample_on_a_defined_row(tmp_path):
 
 
 def test_census_row_projection_contains_no_payload(tmp_path):
-    # THE COMMIT-SAFETY PIN (§5.4): the census markdown is committed to the instance repo and
+    # THE COMMIT-SAFETY PIN: the census markdown is committed to the instance repo and
     # auto-pushed by the armed commit-push loop, and an UNDEFINED item embeds a raw payload.
     q, idx = _seed(tmp_path, [(_slackish("s1"), "consumed")])
     item = screener.census(q, idx)["classes"][("slack", "mention")]
@@ -210,7 +210,7 @@ def test_census_without_an_exemplars_dir_skips_capture_and_says_so(tmp_path):
 
 
 def test_census_records_an_exemplar_error_without_aborting_the_pass(tmp_path, monkeypatch):
-    # §5.5: one bad payload must not void a 3344-line census, and an error that is COUNTED and
+    # Carried-error rule: one bad payload must not void a 3344-line census, and an error that is COUNTED and
     # rendered is fail-visible where a bare `except: pass` is not. os.link has no fallback branch
     # (D15), so an unsupported-link OSError lands here and is MEASURED.
     real_capture = exemplars.capture  # bound BEFORE the patch, or _boom recurses into itself

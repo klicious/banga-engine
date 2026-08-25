@@ -1,9 +1,9 @@
-"""Estate-process EMITTER — the PRODUCER seam of the §3c process-event rider (M4).
+"""Process EMITTER — the PRODUCER seam for local process-transition events.
 
-WHY THIS EXISTS: the lane's source set is not closed at external systems. Every estate process
+WHY THIS EXISTS: the lane's source set is not closed at external systems. Every long-running process
 (a review loop, a planner, a milestone gate, a seal) registers ITSELF by appending ONE event to the local tier at
-each meaningful transition (ADR 2026-08-19 ruling 1), so the next decision arrives as a card
-instead of dying in prose. ``routing.yaml:1876-1951`` already seeds all six kinds DEFINED-ACTIVE
+each meaningful transition (a ratified design ruling), so the next decision arrives as a card
+instead of dying in prose. The instance's routing table seeds all six kinds DEFINED-ACTIVE
 with ``observed_n: 0`` — that zero means "no producer yet". This module is that producer.
 
 ONE WRITE PATH: every byte reaches the lane through ``store.append_local`` (store.py:89-108) —
@@ -27,32 +27,31 @@ label so any later census can filter it forever; a real event carries NO ``synth
 
 KEYS DELIBERATELY ABSENT, each an active decision:
   ``attest`` / ``attest_ver`` — REFUSED, permanently. ``attest`` is the server drain's MAC seam
-      (src/ingest/attest.py:78); a locally minted MAC is FABRICATED provenance. Same refusal as
-      plan_events.py:14-15. The consequence is carried honestly rather than hidden: the class comes
+      (src/ingest/attest.py:78); a locally minted MAC is FABRICATED provenance. Instance-side emitter scripts make the same refusal. The consequence is carried honestly rather than hidden: the class comes
       from ``kind``, so ``exemplars.record_for`` stamps ``unattested_class_identity: true``
       (exemplars.py:74) and no consumer may claim ATTESTED class identity for one of these.
-  ``status`` — OMITTED, diverging from plan_events.py:215. The INDEX is the single authority for
+  ``status`` — OMITTED, deliberately diverging from earlier instance emitters. The INDEX is the single authority for
       status (``store.set_local_status`` writes only the index, store.py:111-126). A ``status``
       frozen into an append-only journal line is a permanently stale copy of mutable state, and
-      nothing reads it: ``gateway._row`` projects 8 other keys and ``screener._status_of`` joins
+      nothing reads it: instance gateways project the other keys and ``screener._status_of`` joins
       the index (screener.py:118-123).
   ``type`` — never written. ``resolve_identity`` reads ``kind`` first (routing.py:54-56); a
       ``type`` alongside a real ``kind`` is the one ambiguity that docstring calls out, and with no
       extras seam it is unreachable here.
   ``detected_at`` — for a transition emitter, "detected" IS "produced". A key with no distinct
       meaning is noise.
-  ``payload`` / ``body`` / ``raw`` / arbitrary extras — there is NO ``--json`` seam (contrast
-      plan_events.py:207-212), so third-party bytes cannot enter this envelope BY CONSTRUCTION.
+  ``payload`` / ``body`` / ``raw`` / arbitrary extras — there is NO ``--json`` seam (a deliberate contrast
+      to instance-side scripts that accept arbitrary JSON), so third-party bytes cannot enter this envelope BY CONSTRUCTION.
       That is what makes a journal line minted here safe to quote verbatim in a committed artifact.
 
 ONE CLOCK READ feeds both ``produced_at`` and ``received_at``: a locally produced event's
 production and arrival are the SAME instant, and two ``_now_iso()`` calls could differ by a second
 and invent transport latency the event never had. Both fields are needed downstream
-(``screener._event_ts`` / ``gateway._age_minutes`` read ``received_at``;
+(``screener._event_ts`` and instance gateways read ``received_at``;
 ``store._prune_reference_ts`` reads ``produced_at``), so they must agree.
 
-``--lane-dir`` IS REQUIRED — no default, no ``BANGA_LANE_DIR`` fallback (contrast
-plan_events.py:45, a repo-scoped script convenience). ``screener._parse_args`` already refuses to
+``--lane-dir`` IS REQUIRED — no default, no ``BANGA_LANE_DIR`` fallback (a repo-scoped convenience some instance
+scripts allow). ``screener._parse_args`` already refuses to
 guess a lane (screener.py:306-307) and ``load_screener_config`` materialises no phantom paths
 (screener.py:64-73); a WRITE path must be at least as strict as a read path. The failure asymmetry
 decides it: a flag that silently resolved to the operator's production lane is unrecoverable (the
@@ -61,7 +60,7 @@ journal is append-only), while a refusal costs one retry — and ``append_local`
 A ``--config`` seam (symmetry with ``screener``) was considered and rejected: the config seam
 belongs to READ paths, and a write target should be named at the call site.
 
-SIBLING COPY, NAMED: ``scripts/work/plan_events.py:204-221`` (the instance repo) composes the same
+SIBLING COPY, ACKNOWLEDGED: the instance repo's own emitter script composes the same
 ``event_id`` recipe and the same ``payload_sha256`` recipe and calls the same ``append_local``.
 The duplication is DELIBERATELY byte-identical so both local producers mint comparable ids and
 digests; it is not shared by import because that script is live in the instance's runtime and
@@ -98,7 +97,7 @@ import store
 SOURCE = "estate-process"      # constant; NEVER caller-settable (the routing table keys on it)
 EMITTER = "banga.local.emit/v1"
 
-# The CLOSED design-time vocabulary (ADR 2026-08-19 ruling 4). ``routing.yaml:1876-1951`` seeds
+# The CLOSED design-time vocabulary (a ratified design ruling). The instance's routing table seeds
 # exactly these six as DEFINED-ACTIVE; a census can therefore separate process-events from
 # drain-minted lines on ``emitter`` alone, without pattern-matching kinds.
 KINDS = frozenset({"loop1.frozen", "loop2.registered", "milestone.passed",
@@ -122,7 +121,7 @@ _TEST_KIND_RE = re.compile(r"\Atest\.[a-z0-9][a-z0-9.\-]*\Z")
 # payload; the analysis pass groups on them (``process``) and a card must name them (``subject``).
 _KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
 
-_TEXT_MAX = 2000         # the board renders ``str(text)[:240]`` on ONE line (gateway.py:130,136)
+_TEXT_MAX = 2000         # the board renders ``str(text)[:240]`` on ONE line (the instance board's render rule)
 
 _EXIT_USAGE = 2
 _EXIT_SUBSTRATE = 3
@@ -140,7 +139,7 @@ def lane_paths(lane_dir):
 
 
 def event_id_for(kind, dedup_key):
-    """``<source>#<kind>#<dedup_key>`` — plan_events.py:214's recipe verbatim.
+    """``<source>#<kind>#<dedup_key>`` — the instance emitter's recipe verbatim.
 
     DETERMINISTIC and timestamp-free, which IS the idempotence guarantee: re-emitting the same
     transition re-derives the same id and ``append_local`` returns False (store.py:96-99). The one
@@ -214,7 +213,7 @@ def build_event(kind, *, dedup_key, subject, process, text, synthetic=False, now
     }
     if synthetic:
         event["synthetic"] = True
-    # plan_events.py:218-219's recipe, byte-identical: the digest is taken over the envelope
+    # The instance emitter's recipe, byte-identical: the digest is taken over the envelope
     # WITHOUT this key (it cannot contain itself) and ``sort_keys=True`` makes it insertion-order
     # independent. ``exemplars.record_for`` COPIES it verbatim (exemplars.py:79), so a second
     # recipe would make "local-origin integrity digest" ambiguous across the two local producers.
@@ -261,7 +260,7 @@ def _parse_args(argv):
 
 
 def _refuse(code, exc):
-    """Report a refusal on stderr and RETURN its code (plan_events.py:60-62's house style)."""
+    """Report a refusal on stderr and RETURN its code (house style shared with the instance scripts)."""
     print(f"ERROR: {exc}", file=sys.stderr)
     return code
 

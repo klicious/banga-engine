@@ -2,7 +2,7 @@
 import pytest
 import routing
 
-# One rule row per literal (source, kind), shaped like the seeded routing.yaml (§3.3).
+# One rule row per literal (source, kind), shaped like a seeded routing.yaml.
 ROUTES = {
     "github": {
         "github.push": {"card_type": "notice", "band": "rest", "notify": "ignore",

@@ -1,7 +1,7 @@
 """Typed-inbox screener — a PEEK-ONLY census of the WHOLE lane journal (M2).
 
 Partitions every journal line into ``(source, class)`` items, joins the status index, routes each
-class through routing.yaml, and captures ONE first-arrival exemplar per class. It answers the §3b
+class through routing.yaml, and captures ONE first-arrival exemplar per class. It answers the
 question "which classes have no routing rule yet?": every UNDEFINED class is one screener card.
 
 WHY NOT ``store.load_pending``: it short-circuits to ``[]`` when no index entry is PENDING
@@ -46,13 +46,13 @@ _CAPTURED = "captured"
 _ALREADY_CAPTURED = "already-captured"
 _SKIPPED_NO_DIR = "skipped-no-dir"
 
-# THE COMMIT-SAFETY WHITELIST (§5.4). `sample`, `payload`, `text` and `event` are absent by
+# THE COMMIT-SAFETY WHITELIST (the commit-safety rule). `sample`, `payload`, `text` and `event` are absent by
 # construction; `statuses_summary`, `exemplar_file`, `exemplar_sha256` and `exemplar_bytes` are
 # computed below. Every value is a scalar.
 _ROW_KEYS = ("source", "kind", "kind_field", "lifecycle", "count", "first_seen", "last_seen",
              "card_type", "band", "notify", "provenance", "exemplar_status")
 
-# Copied onto a DEFINED item from its routing rule (§5.3).
+# Copied onto a DEFINED item from its routing rule.
 _RULE_FIELDS = ("card_type", "band", "notify", "runbook", "provenance")
 
 
@@ -125,7 +125,7 @@ def _status_of(index, event):
 
 def _new_item(source, kind, kind_field, event, line_no):
     """A fresh class item, seeded from its FIRST arrival (journal order == arrival order on an
-    append-only lane). ``sample`` is the whole first-arrival event VERBATIM (§3b: an embedded
+    append-only lane). ``sample`` is the whole first-arrival event VERBATIM (by contract: an embedded
     sample payload copy); ``_finalize_item`` drops it again from a DEFINED row."""
     first_ts = _event_ts(event)
     return {"source": source, "kind": kind, "kind_field": kind_field,
@@ -138,7 +138,7 @@ def _new_item(source, kind, kind_field, event, line_no):
 def _accumulate(classes, event, line_no, index):
     """Fold ONE parsed journal line into its ``(source, class)`` item; return its ``kind_field``.
 
-    Coalescing is per CLASS, never per event (§3b) — and the key is ``resolve_kind``, NOT the raw
+    Coalescing is per CLASS, never per event (by contract) — and the key is ``resolve_kind``, NOT the raw
     ``event["kind"]`` that ``coalesce._partition`` uses (coalesce.py:77-87). That key is right for
     policy resolution and wrong here: it would collapse 2,311 github events into ``(github, None)``.
     """
@@ -171,7 +171,7 @@ def _capture_exemplar(item, exemplars_dir):
     """Capture this class's exemplar and record the outcome ON the item; return an error record or
     None.
 
-    Errors are CARRIED, never swallowed and never fatal (§5.5): one bad payload must not void a
+    Errors are CARRIED, never swallowed and never fatal: one bad payload must not void a
     3,344-line census, and an error that is counted and rendered is fail-VISIBLE where a bare
     ``except: pass`` is not. Only the two failure modes ``capture`` documents are caught — OSError
     (write / link / fsync, incl. an ``os.link`` this filesystem cannot do) and ValueError
@@ -205,7 +205,7 @@ def _finalize_item(item, routes, exemplars_dir):
     _apply_rule_fields(item, rule)
     error = _capture_exemplar(item, exemplars_dir)
     if item["lifecycle"] != routing.UNDEFINED:
-        item.pop("sample", None)  # §5.3 payload minimisation: the exemplar store already holds one
+        item.pop("sample", None)  # payload minimisation: the exemplar store already holds one
     return error
 
 
@@ -261,7 +261,7 @@ def _file_digest(path):
 
 
 def census_row(item):
-    """Project ONE class item onto the committed-artifact whitelist (§5.4).
+    """Project ONE class item onto the committed-artifact whitelist (the commit-safety rule).
 
     THE COMMIT-SAFETY SEAM. An item embeds a raw payload; a census markdown is committed and
     auto-pushed. Renderers take rows from HERE, so ``sample`` / ``payload`` / ``text`` / ``event``
